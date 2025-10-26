@@ -1,6 +1,7 @@
 package org.reactnative.camera.tasks;
 
 import android.graphics.Rect;
+import android.graphics.ImageFormat;
 import android.util.Log;
 
 import com.facebook.react.bridge.Arguments;
@@ -54,6 +55,7 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
       int viewPaddingTop
   ) {
     mDelegate = delegate;
+    mThemedReactContext = themedReactContext;
     mImageData = imageData;
     mWidth = width;
     mHeight = height;
@@ -67,31 +69,45 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
 
   @Override
   protected Void doInBackground(Void... ignored) {
-    if (isCancelled() || mDelegate == null) {
+    if (isCancelled() || mDelegate == null || mImageData == null) {
       return null;
     }
 
-    TextRecognizer detector = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+    final TextRecognizer detector = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
 
-    InputImage image = InputImage.fromByteArray(mImageData, mWidth, mHeight, getFirebaseRotation(), InputImage.IMAGE_FORMAT_YV12);
+    // KLUCZOWA ZMIANA: NV21 (a nie YV12)
+    InputImage image = InputImage.fromByteArray(
+        mImageData,
+        mWidth,
+        mHeight,
+        getFirebaseRotation(),
+        ImageFormat.NV21
+    );
+
     detector.process(image)
-            .addOnSuccessListener(new OnSuccessListener<Text>() {
-              @Override
-              public void onSuccess(Text firebaseVisionText) {
-                List<Text.TextBlock> textBlocks = firebaseVisionText.getTextBlocks();
-                WritableArray serializedData = serializeEventData(textBlocks);
-                mDelegate.onTextRecognized(serializedData);
-                mDelegate.onTextRecognizerTaskCompleted();
-                }
-            })
-            .addOnFailureListener(
-                    new OnFailureListener() {
-                      @Override
-                      public void onFailure(Exception e) {
-                        Log.e(TAG, "Text recognition task failed" + e);
-                        mDelegate.onTextRecognizerTaskCompleted();
-                        }
-                    });
+        .addOnSuccessListener(new OnSuccessListener<Text>() {
+          @Override
+          public void onSuccess(Text result) {
+            try {
+              List<Text.TextBlock> textBlocks = result.getTextBlocks();
+              WritableArray serializedData = serializeEventData(textBlocks);
+              mDelegate.onTextRecognized(serializedData);
+            } catch (Exception e) {
+              Log.e(TAG, "Text recognition post-process failed: " + e);
+            } finally {
+              mDelegate.onTextRecognizerTaskCompleted();
+              try { detector.close(); } catch (Exception ignore) {}
+            }
+          }
+        })
+        .addOnFailureListener(new OnFailureListener() {
+          @Override
+          public void onFailure(Exception e) {
+            Log.e(TAG, "Text recognition task failed: " + e);
+            mDelegate.onTextRecognizerTaskCompleted();
+            try { detector.close(); } catch (Exception ignore) {}
+          }
+        });
 
     return null;
   }
@@ -121,6 +137,8 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
 
   private WritableArray serializeEventData(List<Text.TextBlock> textBlocks) {
     WritableArray textBlocksList = Arguments.createArray();
+    if (textBlocks == null) return textBlocksList;
+
     for (Text.TextBlock block: textBlocks) {
       WritableMap serializedTextBlock = serializeBloc(block);
       if (mImageDimensions.getFacing() == CameraView.FACING_FRONT) {
@@ -128,24 +146,22 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
       }
       textBlocksList.pushMap(serializedTextBlock);
     }
-
     return textBlocksList;
   }
 
   private WritableMap serializeBloc(Text.TextBlock block) {
     WritableMap encodedText = Arguments.createMap();
     WritableArray lines = Arguments.createArray();
-    for (Text.Line line : block.getLines()) {
-      lines.pushMap(serializeLine(line));
+    if (block.getLines() != null) {
+      for (Text.Line line : block.getLines()) {
+        lines.pushMap(serializeLine(line));
+      }
     }
     encodedText.putArray("components", lines);
-
-    encodedText.putString("value", block.getText());
+    encodedText.putString("value", block.getText() != null ? block.getText() : "");
 
     WritableMap bounds = processBounds(block.getBoundingBox());
-
     encodedText.putMap("bounds", bounds);
-
     encodedText.putString("type", "block");
     return encodedText;
   }
@@ -153,35 +169,45 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
   private WritableMap serializeLine(Text.Line line) {
     WritableMap encodedText = Arguments.createMap();
     WritableArray lines = Arguments.createArray();
-    for (Text.Element element : line.getElements()) {
-      lines.pushMap(serializeElement(element));
+    if (line.getElements() != null) {
+      for (Text.Element element : line.getElements()) {
+        lines.pushMap(serializeElement(element));
+      }
     }
     encodedText.putArray("components", lines);
-
-    encodedText.putString("value", line.getText());
+    encodedText.putString("value", line.getText() != null ? line.getText() : "");
 
     WritableMap bounds = processBounds(line.getBoundingBox());
-
     encodedText.putMap("bounds", bounds);
-
     encodedText.putString("type", "line");
     return encodedText;
   }
 
   private WritableMap serializeElement(Text.Element element) {
     WritableMap encodedText = Arguments.createMap();
-
-    encodedText.putString("value", element.getText());
+    encodedText.putString("value", element.getText() != null ? element.getText() : "");
 
     WritableMap bounds = processBounds(element.getBoundingBox());
-
     encodedText.putMap("bounds", bounds);
-
     encodedText.putString("type", "element");
     return encodedText;
   }
 
   private WritableMap processBounds(Rect frame) {
+    // null-safety: ML Kit nie zawsze zwraca boundingBox
+    if (frame == null) {
+      WritableMap origin0 = Arguments.createMap();
+      origin0.putDouble("x", 0);
+      origin0.putDouble("y", 0);
+      WritableMap size0 = Arguments.createMap();
+      size0.putDouble("width", 0);
+      size0.putDouble("height", 0);
+      WritableMap b0 = Arguments.createMap();
+      b0.putMap("origin", origin0);
+      b0.putMap("size", size0);
+      return b0;
+    }
+
     WritableMap origin = Arguments.createMap();
     int x = frame.left;
     int y = frame.top;
@@ -202,8 +228,8 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
     origin.putDouble("y", y * mScaleY);
 
     WritableMap size = Arguments.createMap();
-    size.putDouble("width", frame.width() * mScaleX);
-    size.putDouble("height", frame.height() * mScaleY);
+    size.putDouble("width", Math.max(0, frame.width()) * mScaleX);
+    size.putDouble("height", Math.max(0, frame.height()) * mScaleY);
 
     WritableMap bounds = Arguments.createMap();
     bounds.putMap("origin", origin);
@@ -213,8 +239,11 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
 
   private WritableMap rotateTextX(WritableMap text) {
     ReadableMap faceBounds = text.getMap("bounds");
+    if (faceBounds == null) return text;
 
     ReadableMap oldOrigin = faceBounds.getMap("origin");
+    if (oldOrigin == null) return text;
+
     WritableMap mirroredOrigin = positionMirroredHorizontally(
             oldOrigin, mImageDimensions.getWidth(), mScaleX);
 
@@ -228,14 +257,16 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
     text.putMap("bounds", newBounds);
 
     ReadableArray oldComponents = text.getArray("components");
-    WritableArray newComponents = Arguments.createArray();
-    for (int i = 0; i < oldComponents.size(); ++i) {
-      WritableMap component = Arguments.createMap();
-      component.merge(oldComponents.getMap(i));
-      rotateTextX(component);
-      newComponents.pushMap(component);
+    if (oldComponents != null) {
+      WritableArray newComponents = Arguments.createArray();
+      for (int i = 0; i < oldComponents.size(); ++i) {
+        WritableMap component = Arguments.createMap();
+        component.merge(oldComponents.getMap(i));
+        rotateTextX(component);
+        newComponents.pushMap(component);
+      }
+      text.putArray("components", newComponents);
     }
-    text.putArray("components", newComponents);
 
     return text;
   }
@@ -243,7 +274,7 @@ public class TextRecognizerAsyncTask extends android.os.AsyncTask<Void, Void, Vo
   public static WritableMap positionTranslatedHorizontally(ReadableMap position, double translateX) {
     WritableMap newPosition = Arguments.createMap();
     newPosition.merge(position);
-    newPosition.putDouble("x", position.getDouble("x") + translateX);
+    newPosition.putDouble("x", position.getDouble("x) + translateX"));
     return newPosition;
   }
 
